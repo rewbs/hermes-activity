@@ -1,0 +1,9 @@
+{
+  "name": "hermes-activity",
+  "version": "0.1.0",
+  "description": "A thread activity tree and cross-chat completion feed for Hermes Desktop",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test" },
+  "engines": { "node": ">=22.15" }
+}
