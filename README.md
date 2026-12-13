@@ -19,6 +19,9 @@ To update a cloned copy, run `git -C "${HERMES_HOME:-$HOME/.hermes}/desktop-plug
 
 ## Using the panel
 
+- **Keep the list short.** Both views show running and queued work plus the three most recent finished items per chat. Change **Idle per chat** in the footer to set a new default or choose **All**. **Show more** expands just one chat. Hidden items still count toward unread totals, and opening a notice reveals its row.
+- **Recognize a reply.** The row shows a short plain-text preview. When the text is unavailable, look for the last tool, completion time and duration. Entries saved by the original plugin only have timing information.
+- **Archived chats** move below all other chats with an **Archived** badge. After one hour they disappear from Activity and its counts. Reloading or receiving more activity doesn't restart the hour. Unarchiving brings back any retained history. Desktop reports the archive flag but not the original time, so archives first discovered on startup without a saved timestamp are hidden immediately.
 - **Follow a task.** Expand a row for details. Subagents nest when the gateway reports parent IDs. Terminal commands stay at chat level. Open the chat or a linked child transcript directly from the row.
 - **Control live work.** Attached subagents offer a transcript tail, steering and interruption. A queued instruction isn't proof of delivery. Stop asks for confirmation and targets just that child or process. A detached count means Desktop knows work is running but doesn't have individual handles; open that chat for details.
 - **Catch up.** Click **View activity** on a notice or use the unread filter. Opening a row acknowledges it. Mark a chat or the current view read, or clear finished entries. These actions only affect the plugin, never the conversation or its sidebar unread state.
@@ -28,7 +31,7 @@ To update a cloned copy, run `git -C "${HERMES_HOME:-$HOME/.hermes}/desktop-plug
 
 Activity watches gateway events while the plugin is loaded. It reconciles live work with `session.active_list`, `subagent.roster`, `subagent.list` and `process.list`. The roster covers the focused agent; the feed also includes events observed from other chats in this window. A `/bg` result appears when `background.complete` arrives. There is no complete archive of historical jobs, short-lived jobs that never appear in a snapshot, or work that finished while disconnected. Missing live records are not treated as successful completions. Scheduled routines and unrelated system processes are outside this view.
 
-The latest 200 finished entries share a local, plugin-scoped history. It includes machine/profile identifiers, session and task IDs, chat titles, short subagent labels, statuses, timestamps and unread markers. These labels may contain sensitive information. Terminal commands, output, reply bodies and transcript tails are not saved by the plugin. Live details disappear on reload. The history is local to Desktop, not a synchronized multi-window log. There is no external service or telemetry.
+The latest 200 finished entries share a local, plugin-scoped history. It includes machine/profile identifiers, session, task and assistant row IDs, chat titles, short subagent labels, last tool names, statuses, timestamps and unread markers. These labels may contain sensitive information. Terminal commands, output, reply previews and transcript tails are not saved by the plugin. After reload, a visible reply can trigger one read of the chat's latest 40 transcript rows via `session.transcript`. Only exact assistant row ID matches restore previews in memory. The history is local to Desktop, not a synchronized multi-window log. There is no external service or telemetry.
 
 ## Development
 

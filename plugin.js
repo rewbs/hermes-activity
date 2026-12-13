@@ -5,10 +5,22 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 const ID = 'hermes-activity'
 const PANE = `${ID}:panel`
 const LIMIT = 200
+const ARCHIVE_WINDOW = 60 * 60 * 1000
+const idleOptions = [1, 2, 3, 4, 5, 10, 20, LIMIT]
 const key = (...parts) => JSON.stringify(parts)
 const live = row => row.state === 'running' || row.state === 'queued'
 const text = value => typeof value === 'string' ? value.trim() : ''
 const label = value => text(value).replace(/\s+/g, ' ').slice(0, 140)
+function replyLabel(body) {
+  return label(body.slice(0, 800).replace(/^\s*(?:#{1,6}|[-*>])\s+/gm, '')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/\*\*|`/g, ''))
+}
+function replySummary(r) {
+  const what = { failed: 'Reply failed', stopped: 'Reply stopped', unknown: 'Lost track of reply' }[r.state] || 'Replied'
+  const duration = r.time - r.start
+  return [r.tool?.replaceAll('_', ' ').replace(/^./, c => c.toUpperCase()), `${what} at ${new Date(r.time).toLocaleTimeString()}`,
+    duration >= 1000 && age(duration)].filter(Boolean).join(' · ')
+}
 const status = value => ({ completed: 'done', complete: 'done', interrupted: 'stopped', error: 'failed', timeout: 'failed' }[value] || value || 'running')
 const kindName = { turn: 'Reply', agent: 'Subagent', process: 'Terminal', bg: 'Background prompt', count: 'Terminal' }
 const newest = (a, b) => b.time - a.time
@@ -68,33 +80,105 @@ export function forest(rows) {
   return roots
 }
 
-function history(rows) {
+function history(rows, archives) {
   return rows.filter(r => !live(r) && r.kind !== 'count').sort(newest).slice(0, LIMIT).map(r => {
     const { connectionId, profile, sid, title, kind, id, parent, child, state, time, start, unread, exit } = r
     // Never save shell arguments, output, response bodies or live transcripts.
     return { connectionId, profile, sid, title, kind, id, parent, child, state, time, start, unread, exit,
-      name: kind === 'process' ? `Terminal · ${id.slice(-8)}` : kind === 'turn' ? 'Response' : r.name }
+      name: kind === 'process' ? `Terminal · ${id.slice(-8)}` : kind === 'turn' ? undefined : r.name,
+      assistantRow: r.assistantRow, tool: kind === 'turn' ? r.tool : undefined, archivedAt: archives.get(chatKey(r)) }
   })
 }
 
 export function createTracker(ctx) {
   const saved = ctx.storage.get('recent-v1', [])
-  const rows = new Map((Array.isArray(saved) ? saved : []).filter(r => r?.sid && r.id && kindName[r.kind]).map(r => [rowKey(r), r]))
+  const rows = new Map()
+  const archives = new Map(), archiveReads = new Map(), restore = new Set()
+  for (const item of Array.isArray(saved) ? saved : []) {
+    if (!item?.sid || !item.id || !kindName[item.kind]) continue
+    const { archivedAt, ...r } = item
+    if (Number.isFinite(archivedAt)) archives.set(chatKey(r), archivedAt)
+    if (r.kind === 'turn') {
+      r.name = replySummary(r)
+      if (r.assistantRow) restore.add(chatKey(r))
+    }
+    rows.set(rowKey(r), r)
+  }
   const bindings = new Map(), titles = new Map(), turns = new Map(), counts = new Map()
   const pending = new Map(), dirty = new Set(), lastRead = new Map()
-  const data = atom([...rows.values()]), view = atom({ all: false, selected: null })
+  const data = atom([]), view = atom({ all: false, selected: null })
   const alerts = atom(ctx.storage.get('alerts', true))
+  const savedLimit = ctx.storage.get('idleLimit', 3)
+  const idleLimit = atom(idleOptions.includes(savedLimit) ? savedLimit : 3)
   const banner = atom('')
   let disposed = false, serial = 0, scheduled = false, save = false
   const bindingKey = (o, rt) => key(ownerKey(o), rt)
   const list = () => [...rows.values()]
   const titleOf = o => titles.get(chatKey(o)) || o.title || fallback(o.sid)
   const allFor = o => list().filter(r => chatKey(r) === chatKey(o))
+  const expiresAt = o => (archives.get(chatKey(o)) ?? Infinity) + ARCHIVE_WINDOW
+  let expiry
+  function setArchived(o, archived, at = Date.now()) {
+    if (disposed || typeof archived !== 'boolean') return
+    const k = chatKey(o)
+    archiveReads.delete(k)
+    if (archives.has(k) === archived) return
+    if (archived) archives.set(k, at)
+    else archives.delete(k)
+    publish(true)
+  }
+  async function checkArchive(o, at) {
+    const k = chatKey(o), token = {}
+    archiveReads.set(k, token)
+    const info = await request(o, 'session.info', { session_id: o.sid }).catch(() => null)
+    if (disposed || archiveReads.get(k) !== token) return
+    archiveReads.delete(k)
+    setArchived(o, info?.archived, at)
+  }
+  // Only the mutation carries a live transition. A cold snapshot has no archive
+  // date: don't grant old archives a new hour just because Desktop restarted.
+  const cold = new Map(list().map(r => [ownerKey(r), r]))
+  async function reconcileArchives(owner, at = 0) {
+    const chats = new Map(list().filter(r => ownerKey(r) === ownerKey(owner)).map(r => [chatKey(r), r]))
+    if (!chats.size) return
+    const token = {}
+    for (const k of chats.keys()) archiveReads.set(k, token)
+    try {
+      const route = await routeFor(owner)
+      if (disposed || (!route && ownerKey(owner) !== ownerKey(scope()))) return
+      const page = await host.listPersistedSessions(route, { profile: owner.profile, limit: 500 })
+      const active = new Set(page.sessions.filter(s => !s.archived).flatMap(s => [s.id, s._lineage_root_id, ...(s._lineage_ids || [])]))
+      for (const [k, r] of chats) {
+        if (disposed || archiveReads.get(k) !== token) continue
+        if (active.has(r.sid)) setArchived(r, false)
+        else if (!archives.has(k)) await checkArchive(r, at)
+      }
+    } catch {
+      // A failed list isn't an archive. Retry when this owner is next polled.
+      if (!disposed) cold.set(ownerKey(owner), owner)
+    } finally {
+      for (const k of chats.keys()) if (archiveReads.get(k) === token) archiveReads.delete(k)
+    }
+  }
+  // One bounded read per visible chat after reload. Never guess by timestamp or position.
+  async function restoreReplies(o) {
+    if (disposed || !restore.delete(chatKey(o))) return
+    const page = await request(o, 'session.transcript', { session_id: o.sid, order: 'latest', limit: 40 }).catch(() => null)
+    if (disposed || page?.session_id !== o.sid || !Array.isArray(page.rows)) return
+    const replies = new Map(page.rows.filter(m => m.role === 'assistant').map(m => [m.row_id, text(m.text)]))
+    for (const r of allFor(o)) {
+      if (r.kind !== 'turn' || !r.assistantRow || r.detail) continue
+      const body = replies.get(r.assistantRow)
+      if (!body) continue
+      rows.set(rowKey(r), { ...r, name: replyLabel(body) || r.name, detail: body.slice(0, 2400) })
+      publish()
+    }
+  }
   function flush() {
     scheduled = false
     const items = list()
     if (save) {
-      const completed = history(items)
+      const completed = history(items, archives)
       ctx.storage.set('recent-v1', completed)
       const keep = new Set(completed.map(rowKey))
       for (const r of items) if (!live(r) && !keep.has(rowKey(r))) rows.delete(rowKey(r))
@@ -109,7 +193,18 @@ export function createTracker(ctx) {
       if (missing > 0) extra.push({ ...count, title: titleOf(count), kind: 'count', id: 'other', state: 'running',
         weight: missing, name: `${missing} background process${missing === 1 ? '' : 'es'}`, detail: 'Open this chat to load process details.' })
     }
-    data.set([...list(), ...extra])
+    // Keep history intact for Unarchive. Filter once for both the panel and its chip.
+    const now = Date.now(), visible = []
+    let next = Infinity
+    for (const r of [...list(), ...extra]) {
+      const until = expiresAt(r)
+      if (until <= now) continue
+      next = Math.min(next, until)
+      visible.push(until === Infinity ? r : { ...r, archivedAt: until - ARCHIVE_WINDOW })
+    }
+    clearTimeout(expiry)
+    if (!disposed && Number.isFinite(next)) expiry = setTimeout(() => publish(), next - now)
+    data.set(visible)
   }
   function publish(persist = false) {
     save ||= persist
@@ -125,6 +220,11 @@ export function createTracker(ctx) {
     if (!sid) return o
     if (rt && stored && rt !== stored && bindings.get(k) !== stored) {
       // A draft can receive events before Desktop tells us its durable id.
+      const draft = chatKey({ ...o, sid: rt })
+      if (archives.has(draft)) {
+        setArchived(o, true, archives.get(draft))
+        archives.delete(draft)
+      }
       for (const [id, r] of rows) {
         if (r.sid !== rt || ownerKey(r) !== ownerKey(o)) continue
         rows.delete(id)
@@ -151,7 +251,7 @@ export function createTracker(ctx) {
   }
   function mark(match, remove = false) {
     for (const [k, r] of rows) {
-      if (!live(r) && match(r)) {
+      if (!live(r) && expiresAt(r) > Date.now() && match(r)) {
         if (remove) rows.delete(k)
         else if (r.unread) rows.set(k, { ...r, unread: false })
       }
@@ -174,11 +274,13 @@ export function createTracker(ctx) {
     const row = { ...old, ...o, id, kind, title: titleOf(o), time: now, start: old?.start || now }
     for (const [field, value] of Object.entries(fields)) if (value != null && value !== '') row[field] = value
     if (!live(row)) {
+      const summary = kind === 'turn' ? replySummary(row) : kind === 'process' ? 'Terminal command' : row.name
+      if (kind === 'turn') row.name = replyLabel(row.detail || '') || summary
       const visibleReply = kind === 'turn' && chatKey(focused()) === chatKey(o) && document.hasFocus()
       row.unread = !silent && !visibleReply && row.state !== 'stopped' && row.state !== 'unknown'
-      if (row.unread && alerts.get()) {
+      if (row.unread && alerts.get() && expiresAt(row) > now) {
         host.notify({ id: `${ID}:${k}`, kind: row.state === 'failed' ? 'warning' : 'info',
-          title: row.title, message: `${row.state === 'failed' ? 'Failed' : 'Finished'}: ${kind === 'process' ? 'Terminal command' : kind === 'turn' ? 'Response' : row.name}`,
+          title: row.title, message: `${row.state === 'failed' ? 'Failed' : 'Finished'}: ${summary}`,
           durationMs: 6500, action: { label: 'View activity', onClick: () => {
             const sid = row.sid === row.rt ? bindings.get(bindingKey(row, row.rt)) || row.sid : row.sid
             reveal(true, rowKey({ ...row, sid }))
@@ -216,7 +318,9 @@ export function createTracker(ctx) {
   }
   // Disappearance alone isn't evidence of success. No completion alert on a missing record.
   function lost(r) {
-    rows.set(rowKey(r), { ...r, state: 'unknown', time: Date.now(), unread: false })
+    const row = { ...r, state: 'unknown', time: Date.now(), unread: false }
+    if (r.kind === 'turn') row.name = replySummary(row)
+    rows.set(rowKey(r), row)
     publish(true)
   }
   const boot = Date.now()
@@ -257,39 +361,72 @@ export function createTracker(ctx) {
     const owner = { connectionId: e.connectionId || (rt && rt === focus.rt ? focus.connectionId : scope().connectionId),
       profile: e.profile || p.profile_name || (rt && rt === focus.rt ? focus.profile : scope().profile) }
     if (!owner.connectionId) return
+    if (type === 'sessions.changed') {
+      // The sidebar can archive a detached chat without a session.updated frame.
+      for (const change of p.changes || [{ full_refresh: true }]) {
+        const target = { ...owner, profile: change.profile || owner.profile }
+        if (change.full_refresh) { void reconcileArchives(target, Date.now()); continue }
+        if (change.tree_changed === false) continue
+        for (const sid of change.session_ids || []) {
+          const o = { ...target, sid }
+          if (allFor(o).length || counts.has(chatKey(o))) void checkArchive(o, Date.now())
+        }
+      }
+      return
+    }
+    if (type === 'session.updated') {
+      const sid = bindings.get(bindingKey(owner, rt)) || p.session_id || rt
+      if (sid) setArchived({ ...owner, sid }, p.archived)
+      return
+    }
     if (type === 'session.title' && p.session_id) { bind(owner, null, p.session_id, p.title); return }
     if (!rt) return
     const k = bindingKey(owner, rt)
     const stored = type === 'session.info' ? p.stored_session_id : null
     const o = bind(owner, rt, stored || (rt === focus.rt && ownerKey(owner) === ownerKey(focus) ? focus.sid : null), type === 'session.info' ? p.title : null)
-    if (type === 'message.start' || type === 'message.complete') {
+    if (type === 'session.info') setArchived(o, p.archived)
+    else if (type === 'message.start' || type === 'message.complete') {
       const done = type === 'message.complete'
       const prior = turns.get(k)
       const receipt = p.persisted_turn?.submission_id || p.persisted_turn?.final_assistant_row_id
       if (done && receipt && allFor(o).some(r => r.kind === 'turn' && r.receipt === receipt)) return
       const id = prior?.id || p.turn_id || receipt || `${Date.now()}:${++serial}`
-      if (!done) turns.set(k, { id, start: prior?.start || Date.now() })
+      if (!done) turns.set(k, prior || { id, start: Date.now() })
       else turns.delete(k)
-      const body = text(p.error || p.text || p.rendered)
-      upsert(o, 'turn', id, { name: done ? label(body) || 'Response' : 'Writing reply', start: prior?.start, receipt,
+      const body = text(p.error) || text(p.text) || text(p.rendered) || text(p.failure_reason) || prior?.interim || ''
+      upsert(o, 'turn', id, { name: 'Writing reply', start: prior?.start, receipt, tool: prior?.tool,
+        assistantRow: p.persisted_turn?.final_assistant_row_id,
         state: done ? status(p.status || (p.error ? 'failed' : 'done')) : 'running',
         detail: done ? body.slice(0, 2400) : '' })
       if (done) void inspect(o)
+    } else if (type === 'message.interim') {
+      const turn = turns.get(k)
+      if (turn && text(p.text)) turn.interim = text(p.text).slice(0, 2400)
     } else if (type === 'background.complete') {
       upsert(o, 'bg', p.task_id || `bg:${Date.now()}`, { name: `Background prompt ${p.task_id || ''}`, state: 'done', detail: text(p.text).slice(0, 4000) })
     } else if (type.startsWith('subagent.')) {
       const done = type === 'subagent.complete'
       agent(o, p, p.status || (done ? 'done' : type === 'subagent.spawn_requested' ? 'queued' : 'running'), 'event')
       if (done) void inspect(o)
-    } else if (type === 'tool.complete' && ['terminal', 'process_manage', 'tool_call', 'delegate_task'].includes(p.name)) void inspect(o)
+    } else if (type === 'tool.complete') {
+      const turn = turns.get(k)
+      if (turn) turn.tool = label(p.name)
+      if (['terminal', 'process_manage', 'tool_call', 'delegate_task'].includes(p.name)) void inspect(o)
+    }
   }
-  for (const type of ['session.info', 'session.title', 'message.start', 'message.complete', 'background.complete', 'tool.complete',
+  for (const type of ['session.info', 'session.title', 'session.updated', 'sessions.changed', 'message.start', 'message.interim', 'message.complete', 'background.complete', 'tool.complete',
     'subagent.spawn_requested', 'subagent.start', 'subagent.progress', 'subagent.tool', 'subagent.complete']) ctx.onEvent(type, event)
-  ctx.onDispose(() => { disposed = true; if (save) flush() })
+  flush()
+  ctx.onDispose(() => { disposed = true; clearTimeout(expiry); if (save) flush() })
 
   async function refresh() {
     const here = focused()
     if (disposed || !here.connectionId) return false
+    for (const [k, owner] of cold) {
+      if (owner.connectionId !== here.connectionId) continue
+      cold.delete(k)
+      void reconcileArchives(owner)
+    }
     const started = Date.now(), targets = new Map()
     function watch(o) { if (o.rt) targets.set(bindingKey(o, o.rt), o) }
     if (here.rt) watch(bind(here, here.rt, here.sid))
@@ -356,7 +493,8 @@ export function createTracker(ctx) {
     void inspect(row)
     return action === 'steer' ? 'Guidance queued' : 'Stop requested'
   }
-  return { data, view, alerts, banner, refresh, reveal, open, mark, control,
+  return { data, view, alerts, banner, refresh, reveal, open, mark, control, restoreReplies, idleLimit,
+    setIdleLimit(value) { idleLimit.set(value); ctx.storage.set('idleLimit', value) },
     toggleAlerts() { alerts.set(!alerts.get()); ctx.storage.set('alerts', alerts.get()) } }
 }
 
@@ -374,6 +512,7 @@ const css = `
 .ha .group { padding:12px 4px 6px; font-weight:600; flex-wrap:nowrap }
 .ha .group + div { margin-bottom:6px }
 .ha .group button { padding:3px; flex:1; justify-content:flex-start }
+.ha .archived { flex:none; font-size:10px; font-weight:500; padding:1px 6px; border-radius:9px; color:var(--ui-text-secondary); background:var(--tint); border:1px solid var(--line) }
 .ha .clip { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; text-align:left }
 .ha .line { display:flex; align-items:center; gap:2px; border-radius:7px }
 .ha .line.open { background:var(--tint) }
@@ -387,6 +526,8 @@ const css = `
 .ha textarea { font:inherit; resize:vertical }
 .ha .actions button { border:1px solid var(--line); font-size:11px }
 .ha .foot { border-top:1px solid var(--line); padding:6px 9px; justify-content:space-between; display:flex; flex-wrap:wrap; align-items:center }
+.ha .foot select { font:inherit; color:inherit; background:transparent; border:1px solid var(--line); padding:2px; border-radius:5px; cursor:pointer }
+.ha button.more { color:var(--hot); font-size:11px; margin-left:22px }
 .ha .empty { padding:40px 15px; display:grid; justify-items:center; gap:9px; text-align:center; color:var(--dim) }
 .ha .empty strong { color:var(--ui-text-primary); font-size:13px }
 .ha .dot { flex:none; background:var(--hot); width:6px; height:6px; border-radius:50% }
@@ -455,6 +596,17 @@ const contains = (node, selected) => rowKey(node.row) === selected || node.child
 function Branch({ tracker: t, node, selected, now }) {
   const r = node.row, k = rowKey(r), open = selected === k
   const [fold, setFold] = useState(false), ref = useRef(null)
+  const online = useValue(host.state.gateway) === 'open'
+  useEffect(() => {
+    if (!online || !r.assistantRow || r.detail) return
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return
+      observer.disconnect()
+      void t.restoreReplies(r)
+    })
+    observer.observe(ref.current)
+    return () => observer.disconnect()
+  }, [online, k, r.assistantRow, r.detail])
   useEffect(() => {
     if (open) {
       if (r.unread) t.mark(item => rowKey(item) === k)
@@ -484,8 +636,37 @@ function Branch({ tracker: t, node, selected, now }) {
     !fold && node.children.length > 0 && h('div', { className: 'tree' }, node.children.map(child => h(Branch, { key: rowKey(child.row), tracker: t, node: child, selected, now }))))
 }
 
+// The list is newest first. Reserve a slot for an older notification target.
+export function visibleRows(list, limit, selected) {
+  const pinned = selected && list.find(r => !live(r) && rowKey(r) === selected)
+  let remaining = limit - (pinned ? 1 : 0)
+  return list.filter(r => live(r) || r === pinned || remaining-- > 0)
+}
+
+function ChatRows({ tracker, list, limit, selected, now }) {
+  const [expanded, setExpanded] = useState(false)
+  const recent = visibleRows(list, limit, selected)
+  const hidden = list.length - recent.length
+  const nodes = forest(expanded ? list : recent)
+  return h('div', null,
+    nodes.map(node => h(Branch, { key: rowKey(node.row), tracker, node, selected, now })),
+    hidden > 0 && button(expanded ? 'Show fewer' : `Show ${hidden} more`, () => setExpanded(!expanded), null,
+      { className: 'more', 'aria-expanded': expanded }))
+}
+
+export function orderedChats(items) {
+  const groups = new Map()
+  for (const r of items) {
+    if (!groups.has(chatKey(r))) groups.set(chatKey(r), [])
+    groups.get(chatKey(r)).push(r)
+  }
+  return [...groups.values()].sort((a, b) => Number(a[0].archivedAt != null) - Number(b[0].archivedAt != null) ||
+    Number(!!unseen(b)) - Number(!!unseen(a)) || newest(a[0], b[0]))
+}
+
 function Panel({ tracker: t }) {
   const { all, selected } = useValue(t.view), rows = useValue(t.data), alerts = useValue(t.alerts), warning = useValue(t.banner)
+  const limit = useValue(t.idleLimit)
   const online = useValue(host.state.gateway) === 'open'
   useValue(host.state.focusedSessionOwner); useValue(host.state.focusedStoredSessionId); useValue(host.state.focusedSessionId)
   const [now, setNow] = useState(Date.now), [confirm, setConfirm] = useState(false)
@@ -495,21 +676,17 @@ function Panel({ tracker: t }) {
   useEffect(() => { setConfirm(false); setFilter(false) }, [all, scopeId, selected])
   const matches = r => all || chatKey(r) === scopeId
   const items = rows.filter(matches).sort(newest)
-  const groups = new Map()
-  for (const r of items) {
-    if (!groups.has(chatKey(r))) groups.set(chatKey(r), [])
-    groups.get(chatKey(r)).push(r)
-  }
-  const ordered = [...groups.values()].sort((a, b) => Number(!!unseen(b)) - Number(!!unseen(a)) || newest(a[0], b[0]))
+  const ordered = orderedChats(items)
   function group(list) {
-    const first = list[0], nodes = forest(list).filter(n => !filter || n.unread || selected === rowKey(n.row))
-    if (!nodes.length) return null
+    const first = list[0], matching = filter ? list.filter(r => r.unread || selected === rowKey(r)) : list
+    if (!matching.length) return null
     return h('section', { key: chatKey(first) },
       h('div', { className: 'group' },
         button(`Open ${first.title}`, () => t.open(first), h('span', { className: 'clip' }, first.title)),
+        first.archivedAt != null && h('span', { className: 'archived', title: `Archived at ${new Date(first.archivedAt).toLocaleTimeString()}` }, 'Archived'),
         all && h('span', { className: 'dim clip', title: `${first.connectionId} / ${first.profile}`, style: { maxWidth: '38%' } }, first.profile),
         unseen(list) > 0 && button(`Mark ${first.title} read`, () => t.mark(r => chatKey(r) === chatKey(first)), `${unseen(list)} new`, { style: { color: 'var(--hot)', fontSize: 11 } })),
-      h('div', null, nodes.map(node => h(Branch, { key: rowKey(node.row), tracker: t, node, selected, now }))))
+      h(ChatRows, { key: key(limit, filter), tracker: t, list: matching, limit, selected, now }))
   }
   return h('div', { className: 'ha', 'aria-label': 'Activity panel' },
     h('style', null, css),
@@ -524,6 +701,8 @@ function Panel({ tracker: t }) {
         h('strong', null, filter ? 'All caught up' : 'No activity yet'),
         filter ? button('Show all activity', () => setFilter(false)) : 'Replies, delegated work and terminal jobs will appear here as they run.')),
     h('div', { className: 'foot dim' }, h('span', null, `${running(items)} running`),
+      h('label', null, 'Idle per chat ', h('select', { value: limit, onChange: e => t.setIdleLimit(Number(e.target.value)) },
+        idleOptions.map(n => h('option', { key: n, value: n }, n === LIMIT ? 'All' : n)))),
       confirm ? h('span', null, button('Clear finished', () => { t.mark(matches, true); setConfirm(false) }), button('Cancel', () => setConfirm(false))) :
         h('span', null, button('Mark all read', () => t.mark(matches), null, { disabled: !unseen(items) }),
           button('Clear finished activity', () => setConfirm(true), icon('Trash2'), { disabled: !items.some(r => !live(r)) }))))

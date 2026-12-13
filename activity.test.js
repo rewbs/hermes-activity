@@ -14,7 +14,7 @@ registerHooks({ resolve(name, context, next) {
   return { url: 'data:text/javascript,' + encodeURIComponent(modules[name]), shortCircuit: true }
 } })
 const { host, atom } = await import('@hermes/plugin-sdk')
-const { default: plugin, createTracker, forest } = await import('./plugin.js')
+const { default: plugin, createTracker, forest, visibleRows, orderedChats } = await import('./plugin.js')
 globalThis.document = { hasFocus: () => true }
 
 function setup(storage = new Map()) {
@@ -29,6 +29,7 @@ function setup(storage = new Map()) {
   Object.assign(host, {
     state: { gatewayProfile: atom('default'), connectionId: atom('local'), focusedSessionOwner: atom(owner), focusedSessionId: atom('r'), focusedStoredSessionId: atom('s') },
     notify: note => notes.push(note), revealPane: pane => panes.push(pane), profileRoutes: async () => [],
+    listPersistedSessions: async () => answers.persisted || { sessions: [] },
     request: async (method, params) => { calls.push([method, params]); return answers[method] }
   })
   const tracker = createTracker(ctx)
@@ -41,6 +42,76 @@ test('both palette commands reveal the contributed pane', () => {
   plugin.register(f.ctx)
   for (const c of f.contributions.filter(c => c.area === 'palette')) c.data.run()
   assert.deepEqual(f.panes, Array(2).fill(`${plugin.id}:${f.contributions.find(c => c.area === 'panes').id}`))
+})
+
+test('an unread archive sorts last and expires once across reloads, until restored', async t => {
+  const now = Date.now(), hour = 60 * 60 * 1000
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now })
+  const f = setup(), other = { session_id: 'b' }
+  f.emit('message.complete', { text: 'First' })
+  f.emit('background.complete', { task_id: 'second' }, other)
+  f.emit('session.updated', { operation: 'sidebar', session_id: 'b', archived: true }, other)
+  await settle()
+  assert.deepEqual(orderedChats(f.rows()).map(group => [group[0].sid, group[0].archivedAt]), [['s', undefined], ['b', now]])
+  f.close()
+  t.mock.timers.tick(hour - 1)
+  const next = setup(f.storage)
+  next.emit('session.info', { archived: true }, other)
+  next.emit('background.complete', { task_id: 'late' }, other)
+  await settle()
+  assert.equal(next.rows().filter(r => r.archivedAt === now).length, 2)
+  t.mock.timers.tick(1)
+  await settle()
+  assert.deepEqual(next.rows().map(r => r.sid), ['s'])
+  next.close()
+  const after = setup(f.storage)
+  assert.deepEqual(after.rows().map(r => r.sid), ['s'])
+  after.emit('session.updated', { operation: 'sidebar', archived: false, session_id: 'b' }, other)
+  await settle()
+  assert.equal(after.rows().length, 3)
+  assert.ok(after.rows().every(r => !r.archivedAt))
+  after.close()
+})
+
+test('archive reconciliation respects the owner and cannot overwrite a newer restore', async () => {
+  const f = setup(), changed = () => f.emit('sessions.changed', { changes: [{ profile: 'default', session_ids: ['s'], tree_changed: true }] }, { session_id: '' })
+  for (const connectionId of ['local', 'away']) f.emit('background.complete', { task_id: 'test' }, { session_id: 's', connectionId })
+  f.answers['session.info'] = { archived: true }
+  changed()
+  await settle()
+  assert.deepEqual(f.rows().filter(r => r.archivedAt).map(r => r.connectionId), ['local'])
+  const { promise, resolve } = Promise.withResolvers()
+  f.answers['session.info'] = promise
+  changed()
+  await settle()
+  f.emit('session.updated', { archived: false, session_id: 's' }, { session_id: 's' })
+  resolve({ archived: true })
+  await settle()
+  assert.ok(f.rows().every(r => !r.archivedAt))
+  f.close()
+})
+
+test('cold startup only hides confirmed archives, never resets their age or races a new archive', async () => {
+  const f = setup()
+  for (const session_id of ['old', 'active', 'other']) f.emit('background.complete', { task_id: 'work' }, { session_id })
+  await settle()
+  f.close()
+  const next = setup(f.storage), { promise, resolve } = Promise.withResolvers()
+  next.answers.persisted = promise
+  host.request = async (method, p) => method === 'session.info' ? (p.session_id === 'old' ? { archived: true } : {}) : next.answers[method]
+  await next.tracker.refresh()
+  next.emit('session.updated', { archived: true }, { session_id: 'active' })
+  resolve({ sessions: [{ id: 'active' }] })
+  await settle()
+  assert.deepEqual(next.rows().map(r => [r.sid, !!r.archivedAt]), [['active', true], ['other', false]])
+  next.close()
+  const back = setup(f.storage)
+  back.answers.persisted = { sessions: [{ id: 'old' }, { id: 'active' }, { id: 'other' }] }
+  await back.tracker.refresh()
+  await settle()
+  assert.equal(back.rows().length, 3)
+  assert.ok(back.rows().every(r => r.archivedAt == null))
+  back.close()
 })
 
 test('builds nested trees even out of order; no cycles or inferred process parents', () => {
@@ -98,6 +169,73 @@ test('early notifications follow a draft to its durable chat even before the UI 
   assert.match(f.tracker.view.get().selected, /durable/)
   assert.equal(f.notes.length, 1)
   assert.deepEqual(f.rows().map(r => r.title), ['Deployment'])
+})
+
+test('reply labels use readable final text; reload restores only the matching assistant row in memory', async () => {
+  const f = setup()
+  f.emit('message.start', { turn_id: 't' })
+  f.emit('tool.complete', { name: 'read_file', args: { path: 'private path' } })
+  f.emit('message.complete', { text: '## **Build passed**\n\n[Report](https://example.org)', persisted_turn: { final_assistant_row_id: 12 } })
+  await settle()
+  assert.equal(f.rows()[0].name, 'Build passed Report')
+  const next = setup(f.storage)
+  assert.match(next.rows()[0].name, /Read file/)
+  next.answers['session.transcript'] = { session_id: 's', rows: [
+    { role: 'assistant', row_id: 12, text: '**Build passed**' },
+    { role: 'assistant', row_id: 13, text: 'Different answer' }
+  ] }
+  await next.tracker.restoreReplies(next.rows()[0])
+  await settle()
+  assert.equal(next.rows()[0].name, 'Build passed')
+  await next.tracker.restoreReplies(next.rows()[0])
+  assert.deepEqual(next.calls, [['session.transcript', { session_id: 's', order: 'latest', limit: 40 }]])
+  next.tracker.mark(() => true)
+  await settle()
+  assert.doesNotMatch(JSON.stringify([...f.storage]), /Build passed|private path|Different answer/)
+})
+
+test('a late transcript cannot repopulate cleared activity or cross chats', async () => {
+  const f = setup()
+  for (const session_id of ['a', 'b']) f.emit('message.complete', { persisted_turn: { final_assistant_row_id: 7 } }, { session_id })
+  await settle()
+  const next = setup(f.storage), { promise, resolve } = Promise.withResolvers()
+  next.answers['session.transcript'] = promise
+  const read = next.tracker.restoreReplies(next.rows()[0])
+  next.tracker.mark(r => r.sid === 'a', true)
+  resolve({ session_id: 'a', rows: [{ role: 'assistant', row_id: 7, text: 'Other chat' }] })
+  await read
+  await settle()
+  assert.deepEqual(next.rows().map(r => [r.sid, r.detail]), [['b', undefined]])
+})
+
+test('old and empty replies have distinct labels without saving transcript text', async () => {
+  const f = setup(new Map([['recent-v1', [{ sid: 's', id: 'old', kind: 'turn', state: 'done', time: 65000, start: 1000, name: 'Response' }]]]))
+  assert.match(f.rows()[0].name, /1m/)
+  f.emit('message.start', {})
+  f.emit('message.interim', { text: 'Checked the release' })
+  f.emit('message.complete', { text: '' })
+  f.emit('message.complete', { text: '  ', rendered: 'Found the issue' })
+  await settle()
+  assert.deepEqual(f.rows().slice(1).map(r => r.name), ['Checked the release', 'Found the issue'])
+  assert.doesNotMatch(JSON.stringify([...f.storage]), /Checked the release|Found the issue/)
+})
+
+test('limit counts finished rows only, keeps notice targets reachable and persists independently of history', async () => {
+  const f = setup(), other = { session_id: 'other' }
+  for (const task_id of ['one', 'two', 'three', 'four']) f.emit('background.complete', { task_id }, other)
+  f.emit('subagent.start', { subagent_id: 'agent' }, other)
+  f.emit('subagent.spawn_requested', { subagent_id: 'queued' }, other)
+  await settle()
+  const rows = f.rows().reverse()
+  const shown = selected => visibleRows(rows, f.tracker.idleLimit.get(), selected).map(r => r.id)
+  assert.deepEqual(shown(), ['queued', 'agent', 'four', 'three', 'two'])
+  f.notes[0].action.onClick()
+  assert.deepEqual(shown(f.tracker.view.get().selected), ['queued', 'agent', 'four', 'three', 'one'])
+  f.tracker.setIdleLimit(1)
+  assert.deepEqual(shown(), ['queued', 'agent', 'four'])
+  const next = setup(f.storage)
+  assert.equal(next.tracker.idleLimit.get(), 1)
+  assert.equal(next.rows().length, 4)
 })
 
 test('ignores replay and late progress, preserves parent and child transcript refs', async () => {
