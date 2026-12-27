@@ -21,7 +21,9 @@ function replySummary(r) {
   return [r.tool?.replaceAll('_', ' ').replace(/^./, c => c.toUpperCase()), `${what} at ${new Date(r.time).toLocaleTimeString()}`,
     duration >= 1000 && age(duration)].filter(Boolean).join(' · ')
 }
-const status = value => ({ completed: 'done', complete: 'done', interrupted: 'stopped', error: 'failed', timeout: 'failed' }[value] || value || 'running')
+const status = value => ({ completed: 'done', complete: 'done', interrupted: 'stopped', cancelled: 'stopped', error: 'failed', timeout: 'failed' }[value] || value || 'running')
+// Split units of one delegate_task call are "<call>-<n>"; task_index counts across the whole call.
+const taskKey = (delegation, index) => delegation && index != null ? key(String(delegation).replace(/-\d+$/, ''), index) : ''
 const kindName = { turn: 'Reply', agent: 'Subagent', process: 'Terminal', bg: 'Background prompt', count: 'Terminal' }
 const newest = (a, b) => b.time - a.time
 const ownerKey = o => key(o.connectionId, o.profile)
@@ -297,7 +299,8 @@ export function createTracker(ctx) {
     upsert(o, 'agent', id, {
       name: label(p.goal) || prev?.name || 'Delegated work', state: status(state), parent: p.parent_id, child: p.child_session_id,
       model: p.model, tools: p.tool_count, tool: p.tool_name || p.last_tool, detail: text(p.summary).slice(0, 4000),
-      start: p.started_at ? p.started_at * 1000 : undefined, origin: source, steer: p.accepting_steer
+      start: p.started_at ? p.started_at * 1000 : undefined, origin: source, steer: p.accepting_steer,
+      task: taskKey(p.delegation_id, p.task_index)
     }, source !== 'event')
   }
   function processSnapshot(o, processes, since) {
@@ -340,8 +343,15 @@ export function createTracker(ctx) {
         const agents = children.value?.subagents
         if (Array.isArray(agents)) {
           for (const p of agents) agent(o, p, p.status, 'snapshot')
+          // Newer gateways also list how finished children ended. A batch is recorded only once all of it
+          // finishes, so a child already marked lost can still settle here.
+          const outcomes = new Map((children.value.outcomes || []).map(x => [taskKey(x.delegation_id, x.task_index), status(x.status)]))
           for (const r of allFor(o)) {
-            if (r.kind === 'agent' && r.rt === o.rt && live(r) && r.time < started - 6000 && !agents.some(a => a.subagent_id === r.id)) lost(r)
+            if (r.kind !== 'agent' || r.rt !== o.rt || agents.some(a => a.subagent_id === r.id)) continue
+            if (r.state !== 'unknown' && !(live(r) && r.time < started - 6000)) continue
+            const state = r.task && outcomes.get(r.task)
+            if (state && state !== 'unknown') upsert(o, 'agent', r.id, { state: state === 'done' || state === 'stopped' ? state : 'failed' }, true)
+            else if (live(r)) lost(r)
           }
         }
         if (chatKey(o) === chatKey(focused())) banner.set(procs.status === 'rejected' || children.status === 'rejected' ? 'Some live details unavailable. Retrying…' : '')

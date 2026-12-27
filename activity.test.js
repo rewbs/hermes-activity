@@ -325,3 +325,26 @@ test('a late poll cannot revive a finished child or write after unload', async (
   assert.equal(f.rows()[0].state, 'done')
   assert.equal(f.notes.length, 1)
 })
+
+test('a child whose completion was missed settles from the recorded outcome, even after it was lost', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const f = setup(), states = () => Object.fromEntries(f.rows().map(r => [r.id, r.state]))
+  f.emit('session.info', { stored_session_id: 's' })
+  for (const [i, id] of ['good', 'bad', 'halted', 'gone'].entries()) {
+    f.emit('subagent.start', { subagent_id: id, delegation_id: 'call', task_index: i })
+  }
+  f.emit('subagent.start', { subagent_id: 'untagged' })
+  t.mock.timers.tick(7000)
+  // An older gateway sends no outcomes; a running batch has none yet.
+  await f.tracker.refresh()
+  assert.deepEqual(new Set(Object.values(states())), new Set(['unknown']))
+  f.answers['subagent.list'] = { subagents: [], outcomes: [
+    // Split units are "<call>-<n>"; task_index counts across the whole call.
+    { delegation_id: 'call-1', task_index: 0, status: 'completed' }, { delegation_id: 'call-2', task_index: 1, status: 'timeout' },
+    { delegation_id: 'call', task_index: 2, status: 'cancelled' }, { delegation_id: 'call', task_index: 3, status: 'unknown' },
+    { delegation_id: 'other', task_index: 0, status: 'error' } ] }
+  await f.tracker.refresh()
+  assert.deepEqual(states(), { good: 'done', bad: 'failed', halted: 'stopped', gone: 'unknown', untagged: 'unknown' })
+  assert.equal(f.notes.length, 0)
+  f.close()
+})
